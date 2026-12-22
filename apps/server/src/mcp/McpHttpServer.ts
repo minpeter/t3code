@@ -53,7 +53,7 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
-import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { advertisedJsonSchema, canonicalizeJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -1710,15 +1710,16 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
     tool: new McpSchema.Tool({
       name: McpToolExposure.TOOL_CALL,
       description:
-        "Invoke any T3 Code MCP tool by exact name (find schemas with tool_search first).",
-      inputSchema: {
+        "Invoke a deferred T3 Code MCP tool by exact name (find names and schemas with tool_search first). Do not invoke tool_search or tool_call.",
+      inputSchema: canonicalizeJsonSchema({
         type: "object",
         properties: {
           name: { type: "string", description: "Exact T3 MCP tool name." },
           arguments: { type: "object", description: "Arguments object for that tool." },
         },
         required: ["name"],
-      },
+        additionalProperties: false,
+      }) as Record<string, unknown>,
       annotations: {
         readOnlyHint: false,
         openWorldHint: false,
@@ -1742,6 +1743,23 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
           typeof payload === "object" && payload !== null && !Array.isArray(payload)
             ? (payload as Record<string, unknown>)
             : undefined;
+        const unknownKeys = record
+          ? Object.keys(record).filter((key) => key !== "name" && key !== "arguments")
+          : [];
+        if (unknownKeys.length > 0) {
+          const named = unknownKeys
+            .slice(0, MAX_NAMED_ARGUMENTS)
+            .map((key) => JSON.stringify(cutText(key, MAX_ARGUMENT_NAME_CHARS)));
+          const more =
+            unknownKeys.length > named.length
+              ? ` and ${unknownKeys.length - named.length} more`
+              : "";
+          return Effect.fail(
+            new McpSchema.InvalidParams({
+              message: `Unknown argument${unknownKeys.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments: name, arguments.`,
+            }),
+          );
+        }
         const name = typeof record?.name === "string" ? record.name.trim() : "";
         if (name.length === 0) {
           return Effect.fail(new McpSchema.InvalidParams({ message: "name is required." }));

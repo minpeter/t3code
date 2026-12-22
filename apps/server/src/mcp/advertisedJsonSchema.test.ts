@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
@@ -103,4 +104,55 @@ it("advertises target.options and modelSelection.options as an object map, not a
     expect(options, tool.name).not.toHaveProperty("anyOf");
     expect(options, tool.name).not.toHaveProperty("items");
   }
+});
+
+it("advertises typed string fields on modelSelection and collapses redundant merged unions", () => {
+  for (const tool of [
+    ProjectToolkit.tools.t3_thread_launch,
+    ThreadToolkit.tools.t3_thread_configure,
+  ]) {
+    const selection = advertisedOptions(tool, ["modelSelection"]);
+    expect(selection, tool.name).toMatchObject({
+      type: "object",
+      properties: {
+        provider: { type: "string" },
+        instanceId: { type: "string" },
+        model: { type: "string" },
+      },
+      required: ["model"],
+    });
+  }
+
+  const upload = advertisedOptions(AttachmentToolkit.tools.t3_attachment_prepare_upload, [
+    "upload",
+  ]);
+  expect(upload).toEqual({
+    type: "object",
+    properties: {
+      type: { type: "string", enum: ["image", "file"] },
+      name: { type: "string" },
+      mimeType: { type: "string" },
+      sizeBytes: { type: "integer", minimum: 1, maximum: 52428800 },
+    },
+    required: ["type", "name", "mimeType", "sizeBytes"],
+  });
+});
+
+it("normalizes empty parameter structs and sorts object keys canonically", () => {
+  const emptyStructTool = Tool.make("no_arg_struct", {
+    parameters: Schema.Struct({}),
+  });
+  expect(JSON.stringify(advertisedJsonSchema(emptyStructTool))).toBe(
+    '{"additionalProperties":false,"type":"object"}',
+  );
+
+  const toolA = Tool.make("order_a", {
+    parameters: Schema.Struct({ z: Schema.String, a: Schema.Int }),
+  });
+  const toolB = Tool.make("order_b", {
+    parameters: Schema.Struct({ a: Schema.Int, z: Schema.String }),
+  });
+  expect(JSON.stringify(advertisedJsonSchema(toolA).properties)).toBe(
+    JSON.stringify(advertisedJsonSchema(toolB).properties),
+  );
 });

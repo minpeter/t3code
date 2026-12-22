@@ -32,6 +32,53 @@ const tagOf = (branch: JsonObject, key: string): Json => {
     : undefined;
 };
 
+const mergeStringEnumWithBareString = (branches: ReadonlyArray<Json>): JsonObject | undefined => {
+  if (branches.length < 2) return undefined;
+  let hasBareString = false;
+  for (const branch of branches) {
+    if (!Predicate.isObject(branch) || branch.type !== "string") return undefined;
+    const keys = Object.keys(branch);
+    if (keys.length === 1) hasBareString = true;
+    else if (!(keys.length === 2 && Array.isArray(branch.enum))) return undefined;
+  }
+  return hasBareString ? { type: "string" } : undefined;
+};
+
+const mergeNumericRanges = (branches: ReadonlyArray<Json>): JsonObject | undefined => {
+  if (branches.length < 2) return undefined;
+  const first = branches[0];
+  if (!Predicate.isObject(first) || (first.type !== "integer" && first.type !== "number")) {
+    return undefined;
+  }
+  const type = first.type;
+  const mins: Array<number> = [];
+  const maxs: Array<number> = [];
+  for (const branch of branches) {
+    if (!Predicate.isObject(branch) || branch.type !== type) return undefined;
+    for (const [key, value] of Object.entries(branch)) {
+      if (key === "type") continue;
+      if (key === "minimum" && typeof value === "number") mins.push(value);
+      else if (key === "maximum" && typeof value === "number") maxs.push(value);
+      else return undefined;
+    }
+  }
+  return {
+    type,
+    ...(mins.length === branches.length ? { minimum: Math.min(...mins) } : {}),
+    ...(maxs.length === branches.length ? { maximum: Math.max(...maxs) } : {}),
+  };
+};
+
+const simplifyAnyOf = (branches: ReadonlyArray<Json>): JsonObject | undefined => {
+  if (branches.length === 1) return Predicate.isObject(branches[0]) ? branches[0] : undefined;
+  return (
+    mergeTaggedObjects(branches) ??
+    preferObjectMapOverItemArray(branches) ??
+    mergeStringEnumWithBareString(branches) ??
+    mergeNumericRanges(branches)
+  );
+};
+
 /** One object for a tagged union of objects: each property once, the tag listing every value. */
 const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefined => {
   if (branches.length < 2) return undefined;
@@ -57,8 +104,10 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
       if (seen === undefined) properties[name] = property;
       else if (JSON.stringify(seen) !== JSON.stringify(property)) {
         const options = Predicate.isObject(seen) && isBareAnyOf(seen) ? seen.anyOf : [seen];
-        if (!options.some((option) => JSON.stringify(option) === JSON.stringify(property)))
-          properties[name] = { anyOf: [...options, property] };
+        if (!options.some((option) => JSON.stringify(option) === JSON.stringify(property))) {
+          const next = [...options, property];
+          properties[name] = simplifyAnyOf(next) ?? { anyOf: next };
+        }
       }
     }
   }
@@ -115,20 +164,46 @@ const compact = (schema: Json, optional: boolean): Json => {
       .flatMap((branch) => (isBareAnyOf(branch) ? branch.anyOf : [branch]))
       .filter((branch) => !(optional && isNullSchema(branch)) && !isJsonStringSchema(branch));
     const { anyOf: _anyOf, ...rest } = result;
-    const only =
-      branches.length === 1
-        ? branches[0]
-        : (mergeTaggedObjects(branches) ?? preferObjectMapOverItemArray(branches));
+    const only = simplifyAnyOf(branches);
     result = Predicate.isObject(only) ? { ...only, ...rest } : { ...rest, anyOf: branches };
   }
   return result;
 };
 
+/** Recursively sorts object keys for byte-stable JSON serialization and prompt-cache stability. */
+export const canonicalizeJsonSchema = (value: Json): Json => {
+  if (Array.isArray(value)) return value.map(canonicalizeJsonSchema);
+  if (!Predicate.isObject(value)) return value;
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((key) => [key, canonicalizeJsonSchema(value[key])]),
+  );
+};
+
+const isEmptyStructFallback = (schema: JsonObject) =>
+  Object.keys(schema).length === 1 && Predicate.isObject(schema.not) && isNullSchema(schema.not);
+
+const normalizeRoot = (schema: Json): Json => {
+  if (!Predicate.isObject(schema)) return schema;
+  if (isEmptyStructFallback(schema)) {
+    return { additionalProperties: false, type: "object" };
+  }
+  if (schema.type !== "object") return schema;
+  const props = Predicate.isObject(schema.properties) ? Object.keys(schema.properties) : [];
+  if (props.length === 0 && schema.additionalProperties === undefined) {
+    const { properties: _properties, required: _required, ...rest } = schema;
+    return { ...rest, additionalProperties: false };
+  }
+  return schema;
+};
+
 /**
- * The input schema T3 advertises for a tool. Drops JSON noise that every thread pays for:
- * `additionalProperties: true`, safe-integer bounds, nested `anyOf`, JSON-string fallbacks, and
- * the `null` branch of optional properties. A tagged union of objects becomes one object.
- * An array-or-object map union advertises only the object map. Decoding still uses the full schema.
+ * Compact, canonically key-sorted input schema advertised for a tool (drops JSON noise,
+ * flattens tagged unions and object-map unions, and normalizes no-arg roots).
+ * Decoding still uses the full schema.
  */
 export const advertisedJsonSchema = (tool: Tool.Any) =>
-  compact(Tool.getJsonSchema(tool), false) as ReturnType<typeof Tool.getJsonSchema>;
+  canonicalizeJsonSchema(normalizeRoot(compact(Tool.getJsonSchema(tool), false))) as ReturnType<
+    typeof Tool.getJsonSchema
+  >;

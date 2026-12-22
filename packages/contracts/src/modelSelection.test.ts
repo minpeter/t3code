@@ -46,6 +46,20 @@ it.effect("ModelSelection treats null options as omitted", () =>
   }),
 );
 
+it.effect("ModelSelection falls back to provider when instanceId is null", () =>
+  Effect.gen(function* () {
+    const parsed = yield* decodeModelSelection({
+      instanceId: null,
+      provider: "codex",
+      model: "gpt-5",
+    });
+    assert.deepStrictEqual(parsed, {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5",
+    });
+  }),
+);
+
 it.effect(
   "ModelSelection decodes unknown driver kinds via legacy provider (rollback / fork invariant)",
   () =>
